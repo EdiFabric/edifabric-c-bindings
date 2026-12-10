@@ -49,6 +49,23 @@ typedef int (*fn_get_result)(unsigned char *, int);
 typedef char *(*fn_get_error)(int);
 typedef void (*fn_free_error)(char *);
 
+/* Native 2.0.0 */
+typedef int (*fn_add_model)(const unsigned char *, int, const unsigned char *, int);
+typedef int (*fn_remove_model)(const unsigned char *, int);
+typedef int (*fn_clear_models)(void);
+typedef int (*fn_count_models)(void);
+typedef int (*fn_build_with_models)(const unsigned char *, int, const char *, const unsigned char *, int,
+                                    unsigned char *, int, int *);
+typedef int (*fn_parse_stream)(const unsigned char *, int, int, const unsigned char *, int,
+                               edifabric_write_fn, void *, int64_t *, int64_t *);
+typedef int (*fn_split_open)(const unsigned char *, int, int, const unsigned char *, int, int64_t *);
+typedef int (*fn_split_next)(int64_t, int *, int *, unsigned char *);
+typedef int (*fn_merge_open)(const unsigned char *, int, int64_t *);
+typedef int (*fn_merge_open_with_models)(const unsigned char *, int, const unsigned char *, int, int64_t *);
+typedef int (*fn_merge_next)(int64_t, int *);
+typedef int (*fn_session_result)(int64_t, unsigned char *, int);
+typedef int (*fn_session_close)(int64_t);
+
 typedef struct {
 #ifdef _WIN32
     HMODULE handle;
@@ -76,6 +93,20 @@ typedef struct {
     fn_get_result get_result;
     fn_get_error get_error;
     fn_free_error free_error; /* optional */
+    /* Native 2.0.0: all bound, or all NULL for an older library. */
+    fn_add_model add_model;
+    fn_remove_model remove_model;
+    fn_clear_models clear_models;
+    fn_count_models count_models;
+    fn_build_with_models build_with_models;
+    fn_parse_stream parse_stream;
+    fn_split_open split_open;
+    fn_split_next split_next;
+    fn_merge_open merge_open;
+    fn_merge_open_with_models merge_open_with_models;
+    fn_merge_next merge_next;
+    fn_session_result session_result;
+    fn_session_close session_close;
 } ef_library;
 
 static ef_library g_lib;
@@ -182,6 +213,39 @@ static int try_load_file(const char *path)
 #endif
         memset(&g_lib, 0, sizeof g_lib);
         return -1;
+    }
+
+    /* The 2.0.0 exports. A 1.x library has none of them; then the functions that need them return -1. */
+    g_lib.add_model = (fn_add_model)sym(handle, "add_model");
+    g_lib.remove_model = (fn_remove_model)sym(handle, "remove_model");
+    g_lib.clear_models = (fn_clear_models)sym(handle, "clear_models");
+    g_lib.count_models = (fn_count_models)sym(handle, "count_models");
+    g_lib.build_with_models = (fn_build_with_models)sym(handle, "build_with_models");
+    g_lib.parse_stream = (fn_parse_stream)sym(handle, "parse_stream");
+    g_lib.split_open = (fn_split_open)sym(handle, "split_open");
+    g_lib.split_next = (fn_split_next)sym(handle, "split_next");
+    g_lib.merge_open = (fn_merge_open)sym(handle, "merge_open");
+    g_lib.merge_open_with_models = (fn_merge_open_with_models)sym(handle, "merge_open_with_models");
+    g_lib.merge_next = (fn_merge_next)sym(handle, "merge_next");
+    g_lib.session_result = (fn_session_result)sym(handle, "session_result");
+    g_lib.session_close = (fn_session_close)sym(handle, "session_close");
+    if (!g_lib.add_model || !g_lib.remove_model || !g_lib.clear_models || !g_lib.count_models ||
+        !g_lib.build_with_models || !g_lib.parse_stream || !g_lib.split_open || !g_lib.split_next ||
+        !g_lib.merge_open || !g_lib.merge_open_with_models || !g_lib.merge_next ||
+        !g_lib.session_result || !g_lib.session_close) {
+        g_lib.add_model = NULL;
+        g_lib.remove_model = NULL;
+        g_lib.clear_models = NULL;
+        g_lib.count_models = NULL;
+        g_lib.build_with_models = NULL;
+        g_lib.parse_stream = NULL;
+        g_lib.split_open = NULL;
+        g_lib.split_next = NULL;
+        g_lib.merge_open = NULL;
+        g_lib.merge_open_with_models = NULL;
+        g_lib.merge_next = NULL;
+        g_lib.session_result = NULL;
+        g_lib.session_close = NULL;
     }
 
     set_load_error(NULL);
@@ -565,9 +629,14 @@ int ef_parse_bytes(const unsigned char *edi, int edi_length,
     ctx.config = config;
     ctx.config_len = config_length;
     ctx.offset = &out->offset;
-    capacity = edi_length > 0 ? edi_length * 12 : 4096;
-    if (capacity < 4096)
-        capacity = 4096;
+
+    /* Ask for the size first: the library keeps the output, so the second call only copies it. */
+    capacity = 0;
+    rc = lib()->parse(edi, edi_length, (int)mode, config, config_length, NULL, 0, &capacity, &out->offset);
+    if (rc == EF_SUCCESS)
+        return EF_SUCCESS; /* no output */
+    if (rc != EF_INSUFFICIENT_CAPACITY)
+        return rc;
     rc = with_growth(capacity, &out->output, &ctx, parse_call);
     return rc;
 }
@@ -708,4 +777,237 @@ int ef_get_result(int size, ef_buffer *out)
     out->data = buffer;
     out->length = size;
     return EF_SUCCESS;
+}
+
+/* ---------------------------------------------------------------------------
+ * Native 2.0.0
+ * --------------------------------------------------------------------------- */
+
+/* The loaded library when it has the 2.0.0 exports, else NULL with ef_last_load_error set. */
+static ef_library *lib_v2(void)
+{
+    ef_library *L = lib();
+    if (!L)
+        return NULL;
+    if (!L->parse_stream) {
+        set_load_error("this function needs ediFabric Native 2.0.0 or later; the loaded library is older");
+        return NULL;
+    }
+    return L;
+}
+
+int ef_add_model(const unsigned char *model, int model_length, const char *key)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    return L->add_model((const unsigned char *)key, utf8_len(key), model, model_length);
+}
+
+int ef_remove_model(const char *key)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    return L->remove_model((const unsigned char *)key, utf8_len(key));
+}
+
+int ef_clear_models(void)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    return L->clear_models();
+}
+
+int ef_count_models(int *count)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!count)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    *count = L->count_models();
+    return EF_SUCCESS;
+}
+
+typedef struct {
+    const unsigned char *input;
+    int input_len;
+    const char *postfix;
+    const unsigned char *model;
+    int model_len;
+} build_with_models_ctx;
+
+static int build_with_models_call(unsigned char *buffer, int capacity, int *out_length, void *ctx)
+{
+    build_with_models_ctx *c = (build_with_models_ctx *)ctx;
+    return lib()->build_with_models(c->input, c->input_len, c->postfix, c->model, c->model_len,
+                                    buffer, capacity, out_length);
+}
+
+int ef_build_with_models_bytes(const unsigned char *json_text, int json_length,
+                               const char *postfix, const char *model, ef_buffer *out)
+{
+    build_with_models_ctx ctx;
+    int capacity;
+    if (!lib_v2())
+        return -1;
+    ctx.input = json_text;
+    ctx.input_len = json_length;
+    ctx.postfix = postfix;
+    ctx.model = (const unsigned char *)model;
+    ctx.model_len = utf8_len(model);
+    capacity = json_length > 4096 ? json_length : 4096;
+    return with_growth(capacity, out, &ctx, build_with_models_call);
+}
+
+int ef_build_with_models(const char *json_text, const char *postfix, const char *model, ef_buffer *out)
+{
+    return ef_build_with_models_bytes((const unsigned char *)json_text, utf8_len(json_text), postfix, model, out);
+}
+
+int ef_parse_stream(const unsigned char *edi, int edi_length,
+                    ef_parse_mode mode,
+                    const unsigned char *config, int config_length,
+                    ef_write_fn write, void *state,
+                    int64_t *output_length, int64_t *output_offset)
+{
+    int64_t length = 0;
+    int64_t offset = 0;
+    int rc;
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!write)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    rc = L->parse_stream(edi, edi_length, (int)mode, config, config_length, write, state, &length, &offset);
+    if (output_length)
+        *output_length = length;
+    if (output_offset)
+        *output_offset = offset;
+    return rc;
+}
+
+static int write_to_file(const unsigned char *data, int length, void *state)
+{
+    if (length <= 0)
+        return 0;
+    return fwrite(data, 1, (size_t)length, (FILE *)state) == (size_t)length ? 0 : 1;
+}
+
+int ef_parse_to_file(const unsigned char *edi, int edi_length,
+                     ef_parse_mode mode, const char *config,
+                     FILE *file, int64_t *output_length, int64_t *output_offset)
+{
+    if (!file)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    return ef_parse_stream(edi, edi_length, mode, (const unsigned char *)config, utf8_len(config),
+                           write_to_file, file, output_length, output_offset);
+}
+
+/* Copy a session's result of size bytes into out. */
+static int copy_session_result(ef_library *L, ef_session session, int size, ef_buffer *out)
+{
+    unsigned char *buffer;
+    int rc;
+    if (size <= 0)
+        return EF_SUCCESS;
+    buffer = (unsigned char *)malloc((size_t)size);
+    if (!buffer)
+        return EF_ERR_INCORRECT_CAPACITY;
+    rc = L->session_result(session, buffer, size);
+    if (rc != EF_SUCCESS) {
+        free(buffer);
+        return rc;
+    }
+    out->data = buffer;
+    out->length = size;
+    return EF_SUCCESS;
+}
+
+int ef_split_open(const unsigned char *edi, int edi_length,
+                  ef_parse_mode mode, const char *config,
+                  ef_session *session)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!session)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    *session = 0;
+    return L->split_open(edi, edi_length, (int)mode, (const unsigned char *)config, utf8_len(config), session);
+}
+
+int ef_split_next(ef_session session, ef_split_step *step, ef_buffer *payload)
+{
+    unsigned char last = 0;
+    int rc;
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!step || !payload)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    step->size = 0;
+    step->offset = 0;
+    step->is_last = 0;
+    buffer_clear(payload);
+    rc = L->split_next(session, &step->size, &step->offset, &last);
+    if (rc != EF_SUCCESS)
+        return rc;
+    step->is_last = last ? 1 : 0;
+    return copy_session_result(L, session, step->size, payload);
+}
+
+int ef_merge_open(const unsigned char *json_text, int json_length, ef_session *session)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!session)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    *session = 0;
+    return L->merge_open(json_text, json_length, session);
+}
+
+int ef_merge_open_with_models(const unsigned char *json_text, int json_length, const char *model,
+                              ef_session *session)
+{
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!session)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    *session = 0;
+    return L->merge_open_with_models(json_text, json_length, (const unsigned char *)model, utf8_len(model),
+                                     session);
+}
+
+int ef_merge_next(ef_session session, ef_buffer *segment)
+{
+    int size = 0;
+    int rc;
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (!segment)
+        return EF_ERR_INCORRECT_OUTPUT_POINTER;
+    buffer_clear(segment);
+    rc = L->merge_next(session, &size);
+    if (rc != EF_SUCCESS)
+        return rc;
+    return copy_session_result(L, session, size, segment);
+}
+
+int ef_session_close(ef_session session)
+{
+    int rc;
+    ef_library *L = lib_v2();
+    if (!L)
+        return -1;
+    if (session == 0)
+        return EF_SUCCESS;
+    rc = L->session_close(session);
+    /* ef_clear_cache closes every session, so one already gone isn't an error. */
+    return rc == EF_ERR_SESSION_NOT_FOUND ? EF_SUCCESS : rc;
 }

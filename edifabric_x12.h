@@ -17,6 +17,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -76,7 +77,12 @@ typedef enum {
     EF_ERR_RATE_EXCEEDED = 636,
     EF_ERR_INVALID_JSON = 637,
     EF_ERR_INCORRECT_LICENSE = 638,
-    EF_ERR_LICENSE_QUOTA_EXCEEDED = 639
+    EF_ERR_LICENSE_QUOTA_EXCEEDED = 639,
+    EF_ERR_LICENSE_SERVER_UNREACHABLE = 640,
+    EF_ERR_MODEL_INCORRECT = 641,
+    EF_ERR_MODEL_NOT_FOUND = 642,
+    EF_ERR_SESSION_NOT_FOUND = 643,
+    EF_ERR_OUTPUT_ABORTED = 644
 } ef_error_code;
 
 /* Heap buffer returned by parse / build / get_token / get_result helpers. */
@@ -178,6 +184,75 @@ int ef_start_merge_bytes(const unsigned char *json_text, int json_length);
 int ef_merge(int *result_size);
 
 int ef_get_result(int size, ef_buffer *out);
+
+/* ---------------------------------------------------------------------------
+ * Native 2.0.0. With an older library these return -1 and ef_last_load_error says why.
+ * --------------------------------------------------------------------------- */
+
+/*
+ * Models by value (Native JSON), as well as or instead of the map. A parse or split looks for
+ * its model in the models added first, then in the map.
+ * ef_add_model: key as in a map ("850", "850:004010", "837:005010X222A1:sender", ...), or NULL
+ *   to add it under {transaction}:{version} and {transaction}:{model} of each of its messages.
+ *   The model is copied; a key added already is replaced. EF_ERR_MODEL_INCORRECT when it isn't
+ *   a model or has nothing to map it by.
+ * ef_remove_model: EF_ERR_MODEL_NOT_FOUND when no model was added under the key.
+ * ef_clear_models: removes the models added; the map stays.
+ * ef_count_models: the number of keys models were added under.
+ */
+int ef_add_model(const unsigned char *model, int model_length, const char *key);
+int ef_remove_model(const char *key);
+int ef_clear_models(void);
+int ef_count_models(int *count);
+
+/*
+ * Build by the model of each transaction, found as a parse finds it (set_map, add_model), or by
+ * model, a map's model name (NULL for none). JSON parsed with {"json": {"typed_numbers": true}}
+ * must be built with this, not ef_build.
+ */
+int ef_build_with_models(const char *json_text, const char *postfix, const char *model, ef_buffer *out);
+int ef_build_with_models_bytes(const unsigned char *json_text, int json_length,
+                               const char *postfix, const char *model, ef_buffer *out);
+
+/*
+ * Streaming parse: the output is given to write in blocks as it's made, on the calling thread,
+ * during the call. write returns 0 to go on; anything else stops the parse with
+ * EF_ERR_OUTPUT_ABORTED. data is valid only during the callback. output_length is the total
+ * bytes given; output_offset is where the validation section begins in modes 2 and 3. Either
+ * may be NULL.
+ */
+typedef int (*ef_write_fn)(const unsigned char *data, int length, void *state);
+
+int ef_parse_stream(const unsigned char *edi, int edi_length,
+                    ef_parse_mode mode,
+                    const unsigned char *config, int config_length,
+                    ef_write_fn write, void *state,
+                    int64_t *output_length, int64_t *output_offset);
+
+/* ef_parse_stream to an open file: EF_ERR_OUTPUT_ABORTED when a write fails. */
+int ef_parse_to_file(const unsigned char *edi, int edi_length,
+                     ef_parse_mode mode, const char *config,
+                     FILE *file, int64_t *output_length, int64_t *output_offset);
+
+/*
+ * Sessions: a split or merge of its own, so any number can be open at once, on different
+ * threads. Use one session from one thread at a time, and close it with ef_session_close.
+ * ef_split_next fills step and, when step->size > 0, payload (ef_free it); stop after the step
+ * with is_last. ef_merge_next gives the next segment (ef_free it), or length 0 at the end.
+ * ef_merge_open_with_models merges by the models, as ef_build_with_models builds.
+ * ef_session_close of a session already closed (or closed by ef_clear_cache) returns 0.
+ */
+typedef int64_t ef_session;
+
+int ef_split_open(const unsigned char *edi, int edi_length,
+                  ef_parse_mode mode, const char *config,
+                  ef_session *session);
+int ef_split_next(ef_session session, ef_split_step *step, ef_buffer *payload);
+int ef_merge_open(const unsigned char *json_text, int json_length, ef_session *session);
+int ef_merge_open_with_models(const unsigned char *json_text, int json_length, const char *model,
+                              ef_session *session);
+int ef_merge_next(ef_session session, ef_buffer *segment);
+int ef_session_close(ef_session session);
 
 #ifdef __cplusplus
 }

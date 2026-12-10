@@ -199,12 +199,78 @@ for (;;) {
 }
 ```
 
+There is one of each per process; to split or merge several files at once, use sessions.
+
+### Sessions (Native 2.0.0)
+
+A session is a split or a merge of its own, so any number can be open at once, on different threads. Close
+each one with `ef_session_close`:
+
+```c
+ef_session session;
+ef_split_open((const unsigned char *)edi, edi_length, EF_PARSE_JSON, config, &session);
+for (;;) {
+    ef_split_step step;
+    ef_buffer payload;
+    if (ef_split_next(session, &step, &payload) != EF_SUCCESS)
+        break;
+    /* handle payload when payload.length > 0 */
+    ef_free(payload.data);
+    if (step.is_last)
+        break;
+}
+ef_session_close(session);
+```
+
+`ef_merge_open` and `ef_merge_open_with_models` open a merge; `ef_merge_next` gives each segment, and a
+segment of length 0 at the end. `ef_merge_open_with_models` merges by the models, as `ef_build_with_models`
+builds.
+
+### Streaming the parse output (Native 2.0.0)
+
+`ef_parse` returns the whole output. `ef_parse_stream` gives it to a callback in blocks as it's made, and
+`ef_parse_to_file` writes it to an open file, so a large file's JSON is never held in memory:
+
+```c
+FILE *out = fopen("claims.json", "wb");
+int64_t length, offset;
+ef_parse_to_file((const unsigned char *)edi, edi_length, EF_PARSE_JSON_VALIDATE, NULL, out, &length, &offset);
+fclose(out);
+```
+
+The callback runs during the call, on the calling thread; `data` is valid only until it returns. A callback
+that returns non-zero stops the parse with 644 (`EF_ERR_OUTPUT_ABORTED`).
+
+### Models by value (Native 2.0.0)
+
+`ef_add_model` adds a model's JSON as well as, or instead of, the map. A parse or split looks in the models
+added first, then in the map:
+
+```c
+ef_add_model(model, model_length, NULL);                    /* under each message's keys */
+ef_add_model(acme850, acme850_length, "850:004010:ACME");   /* under a key of your own */
+ef_remove_model("850:004010:ACME");
+ef_clear_models();
+```
 ### Building EDI
 
 ```c
 ef_buffer edi;
 ef_build(transactions_json, "\r\n", &edi);   /* postfix NULL for compact output */
 ef_free(edi.data);
+```
+
+### Numbers as JSON numbers (Native 2.0.0)
+
+With `{"json": {"typed_numbers": true}}` in the config, `ef_parse` writes the R and Nn elements as JSON
+numbers instead of strings; an Nn has its decimals implied, so `16000` in an N2 is `160.00`. Build such JSON
+with `ef_build_with_models`, which builds by the model of each transaction:
+
+```c
+ef_parse_result result;
+ef_buffer edi;
+ef_parse(x12, EF_PARSE_JSON, "{\"json\":{\"typed_numbers\":true}}", &result);
+ef_build_with_models_bytes(result.output.data, result.output.length, "\r\n", NULL, &edi);
 ```
 
 ## API reference
@@ -215,7 +281,8 @@ Conventions used by every raw ABI function (and mirrored by the wrappers):
 - Inputs are UTF‑8 `byte*` + `int length`.
 - Output functions use **grow-and-retry**: if the buffer is too small the call
   returns `1` (`InsufficientCapacity`) and writes the required size into the
-  length out-parameter; reallocate and call again.
+  length out-parameter; reallocate and call again. `parse` keeps the output that
+  didn't fit, so the second call only copies it: the wrappers ask for the size first.
 - Exceptions never cross the boundary.
 
 The wrappers in `edifabric_x12.h` retry `InsufficientCapacity` automatically and
@@ -227,6 +294,11 @@ return heap buffers you free with `ef_free()`.
 | Lifecycle | `ef_init_logger`, `ef_shutdown_logger`, `ef_clear_cache` |
 | Licensing | `ef_ensure_token`, `ef_get_app_version`, `ef_get_token`, `ef_validate_token`, `ef_set_token`, `ef_get_token_expiration`, `ef_set_serial` |
 | Model map | `ef_set_map`, `ef_set_map_bytes` |
+| Models by value (2.0.0) | `ef_add_model`, `ef_remove_model`, `ef_clear_models`, `ef_count_models` |
+| Processing (2.0.0) | `ef_parse_stream`, `ef_parse_to_file`, `ef_build_with_models`, `ef_build_with_models_bytes` |
+| Sessions (2.0.0) | `ef_split_open`, `ef_split_next`, `ef_merge_open`, `ef_merge_open_with_models`, `ef_merge_next`, `ef_session_close` |
+
+With a library older than 2.0.0, the 2.0.0 functions return -1 and `ef_last_load_error` says why.
 | Processing | `ef_parse`, `ef_start_split`, `ef_split`, `ef_build`, `ef_start_merge`, `ef_merge`, `ef_get_result` |
 | Errors | `ef_get_error`, `ef_free_error`, `ef_raw_get_error`, `ef_free` |
 | Constants | `ef_parse_mode`, `ef_log_level`, `ef_error_code` |
@@ -398,10 +470,15 @@ The easiest way to get the splitter configuration is to select the copy button n
 
 ## Threading
 
-The library holds process-global state (model map, active split reader, active
-merge writer, last result, license) behind an internal lock. `parse` and `build`
-are independent per call, but each split or merge sequence must run to
-completion without another split or merge interleaving from a different thread.
+- `ef_parse`, `ef_parse_stream`, `ef_build`, `ef_build_with_models` and sessions can run at once on different
+  threads, for different files. The models (`ef_set_map`, `ef_add_model`) are shared.
+- Use each session from one thread at a time.
+- `ef_start_split`/`ef_split`, `ef_start_merge`/`ef_merge` and `ef_get_result` are one split and one merge for
+  the process: don't interleave them. Use sessions instead.
+- Changing the models while files are parsed is safe: a parse uses the models as they were when it looked
+  them up.
+- `ef_clear_cache` forgets the license and the models and closes the sessions: call it when nothing else is running.
+- `ef_load_library` isn't thread-safe: load the library before starting threads.
 
 ## Error codes
 
@@ -426,7 +503,7 @@ if you wish to continue.
 | 612 | The logger failed to log |
 | 613 | The map configuration file is invalid |
 | 614 | The output capacity must be positive |
-| 615 | Models map must be set before parsing or splitting |
+| 615 | Models map must be set, or models added, before parsing or splitting |
 | 616 | Mode must be any of: 1 - Parse, 2 - Parse and Validate, 3 - Parse and Validate and Acknowledge |
 | 617 | Parser failed. Contact support@edifabric.com and include a sample project/file to reproduce the issue |
 | 618 | Validation failed. Contact support@edifabric.com and include a sample project/file to reproduce the issue |
@@ -452,6 +529,10 @@ if you wish to continue.
 | 638 | The operation is not supported by your license |
 | 639 | Community daily quota exceeded. Your license has reached its daily call limit. Upgrade your plan at edifabric.com to continue |
 | 640 | The license server can't be reached and no valid token is cached. Check the internet connection, firewall and proxy settings, and try again. Contact support@edifabric.com if this continues |
+| 641 | The model isn't Native JSON, or has no transaction to map it by and no key was given. Enable logging for additional details |
+| 642 | No model was added with this key |
+| 643 | No session is open with this handle: it was closed, or cleared with `clear_cache` |
+| 644 | The output callback returned other than 0, so the parse was stopped |
 
 ## Troubleshooting
 

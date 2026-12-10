@@ -510,13 +510,188 @@ static int demo_merge(const ef_buffer *transactions)
     return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * Native 2.0.0
+ * --------------------------------------------------------------------------- */
+
+static int demo_models(void)
+{
+    char model_path[1024];
+    char *model;
+    int model_length = 0;
+    int count = 0;
+    int rc;
+
+    section("Models by value: add_model, count_models, remove_model, clear_models");
+
+    join_root(model_path, sizeof model_path, "map/model837P.json");
+    model = read_file(model_path, &model_length);
+    if (!model) {
+        fprintf(stderr, "Failed to read %s\n", model_path);
+        return -1;
+    }
+    rc = ef_add_model((const unsigned char *)model, model_length, NULL);
+    if (rc == EF_SUCCESS) {
+        printf("  add_model <- map/model837P.json (no key: added under each message's keys)\n");
+        rc = ef_add_model((const unsigned char *)model, model_length, "837:005010X222A1:ACME");
+    }
+    free(model);
+    if (check(rc, "add_model") != 0)
+        return -1;
+    printf("  add_model <- the same model under the key 837:005010X222A1:ACME\n");
+    if (check(ef_count_models(&count), "count_models") != 0)
+        return -1;
+    printf("  count_models -> %d\n", count);
+    if (check(ef_remove_model("837:005010X222A1:ACME"), "remove_model") != 0 ||
+        check(ef_count_models(&count), "count_models") != 0)
+        return -1;
+    printf("  remove_model(837:005010X222A1:ACME) -> count_models %d\n", count);
+    rc = ef_remove_model("850");
+    {
+        char *message = ef_get_error(rc);
+        printf("  remove_model(850) -> %d %s\n", rc, message ? message : "");
+        ef_free(message);
+    }
+    return 0;
+}
+
+static int demo_typed_numbers(ef_buffer *typed_out)
+{
+    ef_parse_result result;
+    ef_buffer edi;
+
+    section("Typed numbers: parse with json.typed_numbers, build_with_models");
+
+    memset(&result, 0, sizeof result);
+    if (check(ef_parse(g_sample_edi, EF_PARSE_JSON, "{\"json\":{\"typed_numbers\":true}}", &result), "parse") != 0)
+        return -1;
+    printf("  R and Nn elements are JSON numbers: ");
+    preview((const char *)result.output.data, result.output.length, 300);
+    printf("\n");
+
+    memset(&edi, 0, sizeof edi);
+    if (check(ef_build_with_models_bytes(result.output.data, result.output.length, "\r\n", NULL, &edi),
+              "build_with_models") != 0) {
+        ef_free(result.output.data);
+        return -1;
+    }
+    printf("  build_with_models -> %d bytes of X12, by the model of each transaction\n", edi.length);
+    preview((const char *)edi.data, edi.length, 400);
+    printf("\n");
+    ef_free(edi.data);
+    *typed_out = result.output;
+    return 0;
+}
+
+static int count_blocks(const unsigned char *data, int length, void *state)
+{
+    (void)data;
+    (void)length;
+    ++*(int *)state;
+    return 0;
+}
+
+static int demo_parse_stream(void)
+{
+    char path[1024];
+    FILE *file;
+    int64_t length = 0;
+    int64_t offset = 0;
+    int blocks = 0;
+    int rc;
+    int edi_length = (int)strlen(g_sample_edi);
+
+    section("Streaming parse: parse_to_file, parse_stream");
+
+    join_root(path, sizeof path, "837p.json");
+    file = fopen(path, "wb");
+    if (!file) {
+        fprintf(stderr, "Failed to create %s\n", path);
+        return -1;
+    }
+    rc = ef_parse_to_file((const unsigned char *)g_sample_edi, edi_length, EF_PARSE_JSON_VALIDATE, PARSE_CONFIG,
+                          file, &length, &offset);
+    fclose(file);
+    remove(path);
+    if (check(rc, "parse_stream") != 0)
+        return -1;
+    printf("  parse_to_file -> %lld bytes written to %s, validation from byte %lld\n",
+           (long long)length, path, (long long)offset);
+
+    rc = ef_parse_stream((const unsigned char *)g_sample_edi, edi_length, EF_PARSE_JSON, NULL, 0,
+                         count_blocks, &blocks, &length, NULL);
+    if (check(rc, "parse_stream") != 0)
+        return -1;
+    printf("  parse_stream to a callback -> %d blocks, %lld bytes\n", blocks, (long long)length);
+    return 0;
+}
+
+static int demo_sessions(const ef_buffer *typed_json)
+{
+    ef_session splits[2] = {0, 0};
+    int done[2] = {0, 0};
+    int parts[2] = {0, 0};
+    ef_session merge = 0;
+    ef_buffer segment;
+    int segments = 0;
+    int rc = EF_SUCCESS;
+    int i;
+    int edi_length = (int)strlen(g_sample_edi);
+
+    section("Sessions: split_open twice at once, merge_open_with_models");
+
+    /* Two splits open at once, stepped in turn: start_split allows only one. Each could run on a thread of its own. */
+    for (i = 0; i < 2 && rc == EF_SUCCESS; ++i)
+        rc = ef_split_open((const unsigned char *)g_sample_edi, edi_length, EF_PARSE_JSON, SPLIT_CONFIG, &splits[i]);
+    while (rc == EF_SUCCESS && (!done[0] || !done[1])) {
+        for (i = 0; i < 2 && rc == EF_SUCCESS; ++i) {
+            ef_split_step step;
+            ef_buffer payload;
+            if (done[i])
+                continue;
+            rc = ef_split_next(splits[i], &step, &payload);
+            if (rc != EF_SUCCESS)
+                break;
+            if (payload.length > 0)
+                ++parts[i];
+            ef_free(payload.data);
+            done[i] = step.is_last;
+        }
+    }
+    ef_session_close(splits[0]);
+    ef_session_close(splits[1]);
+    if (check(rc, "split_next") != 0)
+        return -1;
+    printf("  split_open 1 -> %d payloads, split_open 2 -> %d payloads\n", parts[0], parts[1]);
+
+    if (check(ef_merge_open_with_models(typed_json->data, typed_json->length, NULL, &merge),
+              "merge_open_with_models") != 0)
+        return -1;
+    for (;;) {
+        rc = ef_merge_next(merge, &segment);
+        if (rc != EF_SUCCESS || segment.length == 0)
+            break;
+        if (++segments == 1) {
+            printf("  first segment: ");
+            fwrite(segment.data, 1, (size_t)segment.length, stdout);
+            printf("\n");
+        }
+        ef_free(segment.data);
+    }
+    ef_session_close(merge);
+    if (check(rc, "merge_next") != 0)
+        return -1;
+    printf("  merge_open_with_models (typed numbers) -> %d segments\n", segments);
+    return 0;
+}
+
 static int demo_teardown(void)
 {
     section("Teardown: clear_cache, shutdown_logger");
 
     if (check(ef_clear_cache(), "clear_cache") != 0)
         return -1;
-    printf("  clear_cache -> map, license, stream state and results reset\n");
+    printf("  clear_cache -> map, models, license, sessions, stream state and results reset\n");
 
     if (check(ef_shutdown_logger(), "shutdown_logger") != 0)
         return -1;
@@ -574,6 +749,7 @@ int main(int argc, char **argv)
     char invalid_path[1024];
     char log_path[1024];
     ef_buffer transactions;
+    ef_buffer typed_json;
     int exit_code = 0;
     int arg_rc;
 
@@ -611,6 +787,7 @@ int main(int argc, char **argv)
     demo_errors();
 
     memset(&transactions, 0, sizeof transactions);
+    memset(&typed_json, 0, sizeof typed_json);
 
     if (demo_logging(log_path) != 0) {
         exit_code = 1;
@@ -643,6 +820,17 @@ int main(int argc, char **argv)
         goto done;
     }
 
+    /* Native 2.0.0 */
+    if (demo_models() != 0 ||
+        demo_typed_numbers(&typed_json) != 0 ||
+        demo_parse_stream() != 0 ||
+        demo_sessions(&typed_json) != 0 ||
+        check(ef_clear_models(), "clear_models") != 0) {
+        exit_code = 1;
+        goto done;
+    }
+    printf("  clear_models -> the models added are removed; the map stays\n");
+
     if (demo_teardown() != 0)
         exit_code = 1;
 
@@ -651,6 +839,7 @@ done:
     ef_shutdown_logger();
 
     ef_free(transactions.data);
+    ef_free(typed_json.data);
     free(g_sample_edi);
     free(g_sample_edi_invalid);
 

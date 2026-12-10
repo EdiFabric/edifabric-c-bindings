@@ -42,8 +42,17 @@ if (ef_parse(edi_text, EF_PARSE_JSON_VALIDATE, NULL, &result) == 0) {
    with `ef_set_serial`: it still works, but checks the serial online on every operation.
 3. Set the model map: `ef_set_map`. `{"default": serial, "maps": {}}` downloads each transaction's model
    from the online spec library; map `message:version` keys to local model files to work offline. Parsing or
-   splitting before this fails with error 615.
+   splitting before this fails with error 615. Or, or as well, add models by value with `ef_add_model(model, length, NULL)`: they're looked up before the map.
 4. Then call `ef_parse`, `ef_build`, or split and merge. On failure the binding returns a non-zero `int`; free every output buffer with `ef_free`.
+
+## Native 2.0.0 functions
+
+- `ef_parse_stream(...)` and `ef_parse_to_file(...)`: the parse output given to a callback or a `FILE *` as it's made. Use them for large files.
+- `ef_split_open`/`ef_split_next`, `ef_merge_open`/`ef_merge_open_with_models`/`ef_merge_next`, `ef_session_close`: sessions.
+  Any number can be open at once, on different threads; prefer them to `ef_start_split`/`ef_start_merge` in new code.
+- `{"json": {"typed_numbers": true}}` in the config writes R and Nn elements as JSON numbers. Build that JSON with
+  `ef_build_with_models`, not `ef_build`.
+- `ef_add_model`, `ef_remove_model`, `ef_clear_models`, `ef_count_models`: models by value.
 
 ## Parse modes
 
@@ -62,6 +71,7 @@ if (ef_parse(edi_text, EF_PARSE_JSON_VALIDATE, NULL, &result) == 0) {
 - **628 / 635**: the process isn't licensed. Call the ensure-token step first.
 - **615**: set the model map before parsing or splitting.
 - **640**: the license server can't be reached and no valid token is cached. Check network, firewall and proxy.
+- **641**: `add_model` was given JSON that isn't a Native model. **643**: a closed session was used.
 - The full error table is in README.md.
 
 ## Models and JSON
@@ -72,8 +82,10 @@ if (ef_parse(edi_text, EF_PARSE_JSON_VALIDATE, NULL, &result) == 0) {
 
 ## Threading
 
-The library keeps process-wide state (model map, license, the active split reader and merge writer). Parse and
-build calls are independent, but don't interleave one split or merge sequence with another from a different thread.
+Parse, `ef_parse_stream`, build and sessions can run at once on different threads, for different files. Use each
+session from one thread at a time. `ef_start_split`/`ef_split` and `ef_start_merge`/`ef_merge` are one of each per
+process: don't interleave them; use sessions. Load the library before starting threads, and call `ef_clear_cache`
+only when nothing else is running.
 
 ## Working in this repository
 
